@@ -1,0 +1,257 @@
+import cv2
+import numpy as np
+import time
+import socket
+import threading
+import argparse
+import sys
+import os
+from flask import Flask, Response, jsonify
+from pynput.keyboard import Key, Controller as KbdController
+from pynput.mouse import Button, Controller as MouseController
+from io import BytesIO
+
+app = Flask(__name__)
+
+kbd = KbdController()
+mouse = MouseController()
+
+KEY_MAP = {
+    "ENTER": Key.enter, "RETURN": Key.enter,
+    "ESC": Key.esc, "ESCAPE": Key.esc,
+    "TAB": Key.tab,
+    "BACKSPACE": Key.backspace, "BS": Key.backspace,
+    "SPACE": Key.space,
+    "UP": Key.up, "DOWN": Key.down, "LEFT": Key.left, "RIGHT": Key.right,
+    "CTRL": Key.ctrl, "CONTROL": Key.ctrl,
+    "ALT": Key.alt,
+    "SHIFT": Key.shift,
+    "F1": Key.f1, "F2": Key.f2, "F3": Key.f3, "F4": Key.f4,
+    "F5": Key.f5, "F6": Key.f6, "F7": Key.f7, "F8": Key.f8,
+    "F9": Key.f9, "F10": Key.f10, "F11": Key.f11, "F12": Key.f12,
+    "DEL": Key.delete, "DELETE": Key.delete,
+    "HOME": Key.home, "END": Key.end,
+    "PGUP": Key.page_up, "PGDN": Key.page_down,
+    "CAPS": Key.caps_lock, "CAPSLOCK": Key.caps_lock,
+    "WIN": Key.cmd, "WINDOWS": Key.cmd,
+    "MENU": Key.menu,
+    "INSERT": Key.insert, "INS": Key.insert,
+}
+
+frame = None
+frame_lock = threading.Lock()
+fps = 30
+quality = 80
+running = True
+screen_capture = None
+
+def capture_screen(monitor=0, target_fps=30, use_dxcam=False):
+    global frame, running, fps
+    fps = target_fps
+    if use_dxcam:
+        try:
+            import dxcam
+            c = dxcam.create(output_color="BGR")
+            c.start(target_fps=target_fps, video_mode=True)
+            test = c.get_latest_frame()
+            if test is not None:
+                print(f"[Screen] dxcam capture started")
+                while running:
+                    img = c.get_latest_frame()
+                    if img is not None:
+                        with frame_lock:
+                            frame = img
+                    else:
+                        time.sleep(0.001)
+                return
+        except Exception as e:
+            print(f"[Screen] dxcam failed ({e}), using PIL...")
+    print("[Screen] PIL capture started")
+    folder = r"C:\Users\X230\Documents\hid_controller"
+    from PIL import ImageGrab
+    while running:
+        try:
+            img = ImageGrab.grab(all_screens=True)
+            with frame_lock:
+                frame = cv2.cvtColor(np.array(img), cv2.COLOR_RGB2BGR)
+            time.sleep(1.0 / target_fps)
+        except Exception as e:
+            print(f"[Screen] PIL error: {e}", flush=True)
+            time.sleep(1)
+
+def get_frame():
+    with frame_lock:
+        if frame is None:
+            return None
+        return frame.copy()
+
+def generate_mjpeg():
+    while running:
+        with frame_lock:
+            if frame is None:
+                time.sleep(0.01)
+                continue
+            ret, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, quality])
+            if not ret:
+                continue
+            jpg = buf.tobytes()
+        yield (b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpg + b"\r\n")
+        time.sleep(1.0 / fps)
+
+@app.route("/")
+def index():
+    with frame_lock:
+        h, w = frame.shape[:2] if frame is not None else (0, 0)
+    return f"""<!DOCTYPE html>
+<html><head><title>KVM Software</title>
+<style>*{{margin:0;padding:0;background:#000;color:#fff;font-family:monospace}}
+body{{display:flex;flex-direction:column;align-items:center;padding:20px}}
+h1{{color:#0f0;font-size:16px;margin:10px}}
+img{{width:100%;max-width:1920px;border:1px solid #333}}
+.info{{color:#666;font-size:12px;margin-top:8px}}</style></head>
+<body>
+<h1>KVM SERVER</h1>
+<img src="/screen" id="s">
+<div class="info">{w}x{h} @ {fps}fps | TCP :54322</div>
+<script>
+(function(){{var i=document.getElementById('s');setInterval(function(){{i.src='/screen?'+Date.now()}},100)}})();
+</script></body></html>"""
+
+@app.route("/screen")
+def screen_feed():
+    return Response(generate_mjpeg(), mimetype="multipart/x-mixed-replace; boundary=frame")
+
+@app.route("/status")
+def status():
+    with frame_lock:
+        h, w = frame.shape[:2] if frame is not None else (0, 0)
+        has_frame = frame is not None
+    return jsonify({
+        "service": "KVM Server",
+        "resolution": f"{w}x{h}" if has_frame else "N/A",
+        "fps": fps,
+        "quality": quality,
+        "tcp_port": 54322,
+        "clients_connected": 0
+    })
+
+def process_command(cmd):
+    cmd = cmd.strip()
+    if not cmd:
+        return
+    print(f"<< {cmd}")
+
+    if cmd.startswith("TYPE "):
+        text = cmd[5:]
+        kbd.type(text)
+        print(f"  -> type: {text}")
+
+    elif cmd.startswith("KBD "):
+        parts = cmd[4:].split("+")
+        modifiers = []
+        char_key = None
+        for p in parts:
+            p = p.strip().upper()
+            if p in KEY_MAP:
+                k = KEY_MAP[p]
+                if k in (Key.ctrl, Key.alt, Key.shift, Key.cmd):
+                    modifiers.append(k)
+                else:
+                    char_key = k
+            elif len(p) == 1:
+                char_key = p.lower()
+            else:
+                return
+        for m in modifiers:
+            kbd.press(m)
+        if char_key:
+            kbd.press(char_key)
+            kbd.release(char_key)
+        for m in reversed(modifiers):
+            kbd.release(m)
+        print(f"  -> kbd: {cmd[4:]}")
+
+    elif cmd.startswith("MOUSE "):
+        rest = cmd[6:]
+        parts = rest.split()
+        if len(parts) >= 2:
+            dx = int(parts[0])
+            dy = int(parts[1])
+            mouse.move(dx, dy)
+        if len(parts) >= 3:
+            btn = parts[2].upper()
+            if btn == "LEFT": mouse.click(Button.left)
+            elif btn == "RIGHT": mouse.click(Button.right)
+            elif btn == "MIDDLE": mouse.click(Button.middle)
+        print(f"  -> mouse: {rest}")
+
+    elif cmd == "STATUS":
+        print("KVM Server OK")
+
+    else:
+        print(f"  -> desconocido: {cmd}")
+
+def tcp_server(port=54322):
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("0.0.0.0", port))
+    srv.listen(5)
+    srv.settimeout(1)
+    print(f"[TCP] Listening on :{port}")
+    while running:
+        try:
+            client, addr = srv.accept()
+            print(f"[TCP] Client: {addr}")
+            buf = ""
+            try:
+                while running:
+                    data = client.recv(4096).decode("utf-8", errors="ignore")
+                    if not data:
+                        break
+                    buf += data
+                    while "\n" in buf:
+                        line, buf = buf.split("\n", 1)
+                        process_command(line.strip())
+            except:
+                pass
+            client.close()
+            print(f"[TCP] Client disconnected: {addr}")
+        except socket.timeout:
+            pass
+        except Exception as e:
+            print(f"[TCP] Error: {e}")
+
+def main():
+    global fps, quality
+    parser = argparse.ArgumentParser(description="KVM Software Server")
+    parser.add_argument("--port", type=int, default=5002, help="MJPEG HTTP port")
+    parser.add_argument("--tcp-port", type=int, default=54322, help="Command TCP port")
+    parser.add_argument("--fps", type=int, default=30, help="Capture FPS")
+    parser.add_argument("--quality", type=int, default=80, help="JPEG quality 1-100")
+    parser.add_argument("--list-monitors", action="store_true", help="List monitors and exit")
+    parser.add_argument("--monitor", type=int, default=0, help="Monitor index to capture")
+    parser.add_argument("--dxcam", action="store_true", help="Use dxcam (faster, requires desktop GPU)")
+    args = parser.parse_args()
+
+    fps = args.fps
+    quality = args.quality
+
+    print("=== KVM SERVER ===")
+    print(f"MJPEG: http://0.0.0.0:{args.port}/screen")
+    print(f"TCP: 0.0.0.0:{args.tcp_port} (comandos KBD/MOUSE/TYPE/STATUS)")
+
+    threading.Thread(target=capture_screen, args=(args.monitor, args.fps, args.dxcam), daemon=True).start()
+    threading.Thread(target=tcp_server, args=(args.tcp_port,), daemon=True).start()
+
+    try:
+        app.run(host="0.0.0.0", port=args.port, debug=False, threaded=True)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        global running
+        running = False
+        if screen_capture:
+            screen_capture.stop()
+
+if __name__ == "__main__":
+    main()

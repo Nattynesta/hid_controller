@@ -1,0 +1,200 @@
+import cv2
+import numpy as np
+import time
+import socket
+import threading
+import argparse
+import requests
+import sys
+from io import BytesIO
+from flask import Flask, Response, jsonify, render_template_string, request
+
+app = Flask(__name__)
+
+SERVER_HOST = ""
+SERVER_MJPEG_PORT = 5002
+SERVER_TCP_PORT = 54322
+frame = None
+frame_lock = threading.Lock()
+connected = False
+running = True
+fps = 15
+
+HTML = """<!DOCTYPE html>
+<html>
+<head>
+<title>KVM Client - {{ host }}</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box;background:#0a0a0a;color:#ddd;font-family:'Cascadia Code',monospace}
+body{display:flex;flex-direction:column;align-items:center;padding:20px;min-height:100vh}
+h1{font-size:16px;color:#0f0;margin:10px 0}
+h1 .s{{color:#ff0}}
+.top{width:100%;max-width:1280px;display:flex;justify-content:space-between;align-items:center;margin-bottom:8px}
+.status{font-size:11px;color:#555}
+.status .dot{color:#0f0}
+.status .dot.off{color:#f00}
+img{width:100%;max-width:1280px;border:1px solid #222;border-radius:4px;image-rendering:pixelated}
+.controls{margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;justify-content:center}
+.cmd-btn{padding:6px 14px;border:1px solid #333;border-radius:3px;cursor:pointer;font-size:11px;background:#111;color:#aaa}
+.cmd-btn:hover{background:#222;color:#0f0;border-color:#0f0}
+.cmd-input{padding:6px 10px;border:1px solid #333;border-radius:3px;font-size:11px;background:#111;color:#ddd;width:300px}
+.cmd-input:focus{{outline:none;border-color:#0f0}}
+.submit-btn{padding:6px 14px;border:1px solid #0f0;border-radius:3px;cursor:pointer;font-size:11px;background:#0f0;color:#000;font-weight:bold}
+.info{font-size:11px;color:#666;margin-top:8px}
+</style>
+</head>
+<body>
+<h1>KVM <span class="s">></span> {{ host }}</h1>
+<div class="top">
+  <div class="status" id="status"><span class="dot">&#9679;</span> CONECTADO</div>
+  <div class="info">{{ res }} @ {{ fps }}fps</div>
+</div>
+<img src="/screen" id="screen">
+<div class="controls">
+  <button class="cmd-btn" onclick="send('STATUS')">STATUS</button>
+  <button class="cmd-btn" onclick="send('KBD F5')">F5</button>
+  <button class="cmd-btn" onclick="send('KBD F11')">F11</button>
+  <button class="cmd-btn" onclick="send('KBD CTRL+ALT+DEL')">CTRL+ALT+DEL</button>
+  <button class="cmd-btn" onclick="send('KBD WIN+R')">WIN+R</button>
+  <button class="cmd-btn" onclick="send('KBD WIN')">WIN</button>
+  <button class="cmd-btn" onclick="send('KBD TAB')">TAB</button>
+  <button class="cmd-btn" onclick="send('KBD ENTER')">ENTER</button>
+  <button class="cmd-btn" onclick="send('KBD ESC')">ESC</button>
+  <button class="cmd-btn" onclick="send('MOUSE 0 0 LEFT')">CLICK</button>
+  <button class="cmd-btn" onclick="send('MOUSE 0 0 RIGHT')">RIGHT</button>
+</div>
+<div class="controls">
+  <input class="cmd-input" id="cmd" placeholder="Comando directo (TYPE, KBD, MOUSE, MODE, STATUS...)" onkeydown="if(event.key==='Enter')send(this.value)">
+  <button class="submit-btn" onclick="send(document.getElementById('cmd').value)">ENVIAR</button>
+</div>
+<div class="info" id="response"></div>
+<script>
+function send(cmd){
+  if(!cmd)return;
+  fetch('/cmd',{method:'POST',headers:{'Content-Type':'text/plain'},body:cmd})
+  .then(r=>r.text()).then(t=>document.getElementById('response').textContent=t);
+  document.getElementById('cmd').value='';
+}
+(function(){
+  var img=document.getElementById('screen');
+  setInterval(function(){img.src='/screen?'+Date.now()},100);
+})();
+</script>
+</body>
+</html>"""
+
+def fetch_feed():
+    global frame, connected, fps
+    url = f"http://{SERVER_HOST}:{SERVER_MJPEG_PORT}/screen"
+    while running:
+        try:
+            resp = requests.get(url, stream=True, timeout=10)
+            connected = True
+            chunks = b""
+            for chunk in resp.iter_content(chunk_size=8192):
+                if not running:
+                    break
+                chunks += chunk
+                while b"\xff\xd8" in chunks and b"\xff\xd9" in chunks:
+                    start = chunks.find(b"\xff\xd8")
+                    end = chunks.find(b"\xff\xd9", start) + 2
+                    jpg = chunks[start:end]
+                    img = cv2.imdecode(np.frombuffer(jpg, np.uint8), cv2.IMREAD_COLOR)
+                    if img is not None:
+                        with frame_lock:
+                            frame = img
+                    chunks = chunks[end:]
+        except Exception as e:
+            connected = False
+            print(f"[Client] Connection error: {e}")
+            time.sleep(3)
+
+def get_frame():
+    with frame_lock:
+        if frame is None:
+            return None
+        return frame.copy()
+
+def generate_mjpeg():
+    while running:
+        with frame_lock:
+            if frame is None:
+                time.sleep(0.01)
+                continue
+            ret, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 75])
+            if not ret:
+                continue
+            jpg = buf.tobytes()
+        yield (b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpg + b"\r\n")
+        time.sleep(1.0 / fps)
+
+def send_cmd(cmd):
+    try:
+        s = socket.socket()
+        s.settimeout(5)
+        s.connect((SERVER_HOST, SERVER_TCP_PORT))
+        s.sendall((cmd.strip() + "\r\n").encode())
+        time.sleep(0.3)
+        s.close()
+        return f"OK: {cmd}"
+    except Exception as e:
+        return f"ERROR: {e}"
+
+@app.route("/")
+def index():
+    with frame_lock:
+        h, w = frame.shape[:2] if frame is not None else (0, 0)
+    return render_template_string(HTML, host=SERVER_HOST, res=f"{w}x{h}" if frame is not None else "N/A", fps=fps)
+
+@app.route("/screen")
+def screen_feed():
+    return Response(generate_mjpeg(), mimetype="multipart/x-mixed-replace; boundary=frame")
+
+@app.route("/cmd", methods=["POST"])
+def cmd():
+    cmd_text = request.get_data(as_text=True)
+    result = send_cmd(cmd_text)
+    return result
+
+@app.route("/status")
+def status():
+    with frame_lock:
+        h, w = frame.shape[:2] if frame is not None else (0, 0)
+    return jsonify({
+        "server": f"{SERVER_HOST}:{SERVER_MJPEG_PORT}",
+        "connected": connected,
+        "resolution": f"{w}x{h}" if frame is not None else "N/A",
+        "fps": fps
+    })
+
+def main():
+    global SERVER_HOST, SERVER_MJPEG_PORT, SERVER_TCP_PORT, fps
+    parser = argparse.ArgumentParser(description="KVM Software Client")
+    parser.add_argument("server", help="KVM server IP or hostname")
+    parser.add_argument("--video-port", type=int, default=5002, help="Server MJPEG port")
+    parser.add_argument("--tcp-port", type=int, default=54322, help="Server TCP command port")
+    parser.add_argument("--port", type=int, default=5003, help="Local HTTP port")
+    parser.add_argument("--fps", type=int, default=15, help="Display FPS")
+    args = parser.parse_args()
+
+    SERVER_HOST = args.server
+    SERVER_MJPEG_PORT = args.video_port
+    SERVER_TCP_PORT = args.tcp_port
+    fps = args.fps
+
+    print(f"=== KVM CLIENT ===")
+    print(f"Server: {SERVER_HOST}:{SERVER_MJPEG_PORT} (video) / :{SERVER_TCP_PORT} (cmd)")
+    print(f"Local:  http://0.0.0.0:{args.port}")
+
+    threading.Thread(target=fetch_feed, daemon=True).start()
+
+    try:
+        app.run(host="0.0.0.0", port=args.port, debug=False, threaded=True)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        global running
+        running = False
+
+if __name__ == "__main__":
+    main()
